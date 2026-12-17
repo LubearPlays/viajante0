@@ -19,7 +19,7 @@ public class Viajante0Config {
     public double terrorIntensity = 1.0;
     public double soundVolume = 1.0;
     /** Duração total da experiência (tempo com jogadores online) até a fase 5. */
-    public int durationMinutes = 60;
+    public int durationMinutes = 40;
     public boolean reduceVisualEffects = false;
     /** Reservado: ainda não existem efeitos de flash implementados. */
     public boolean reduceFlashes = false;

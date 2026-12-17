@@ -1,8 +1,9 @@
 package com.luverso.viajante0.entity;
 
 import com.luverso.viajante0.config.Viajante0Config;
-import com.luverso.viajante0.director.Viajante0Director;
+import com.luverso.viajante0.director.HorrorEvents;
 import com.luverso.viajante0.director.ProgressionState;
+import com.luverso.viajante0.director.Viajante0Director;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.attribute.DefaultAttributeContainer;
 import net.minecraft.entity.attribute.EntityAttributes;
@@ -16,6 +17,7 @@ import net.minecraft.entity.effect.StatusEffects;
 import net.minecraft.entity.mob.PathAwareEntity;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.particle.ParticleTypes;
+import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.sound.SoundCategory;
 import net.minecraft.sound.SoundEvent;
@@ -25,8 +27,12 @@ import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.World;
 
 /**
- * Viajante 0. Estado ESPERANDO vive no Director (cooldown sem entidade em campo).
- * A entidade não é salva no mundo e não pode ser morta (exceto pelo void).
+ * Viajante 0 (V2).
+ *  OBSERVANDO   (fase 2): fica longe, com a cabeça torta; cada vez que você desvia o olhar e volta, está MAIS PERTO.
+ *  INVESTIGANDO (fase 3): só se move quando você NÃO está olhando; congela se você encara.
+ *  PERSEGUINDO  (fase 4): persegue sem parar, mais rápido se você não olha; some e reaparece atrás de você se travar.
+ *  MANIPULANDO: dispara eventos de terror perto do jogador.
+ * Não pode ser morto. Não é salvo no mundo.
  */
 public class Viajante0Entity extends PathAwareEntity {
     public enum State { OBSERVANDO, INVESTIGANDO, MANIPULANDO, PERSEGUINDO, DESAPARECENDO }
@@ -34,7 +40,8 @@ public class Viajante0Entity extends PathAwareEntity {
     private static final TrackedData<Integer> STATE =
             DataTracker.registerData(Viajante0Entity.class, TrackedDataHandlerRegistry.INTEGER);
 
-    private int stateTicks, lookedTicks, noPlayerTicks, stuckChecks;
+    private int stateTicks, lookedTicks, noPlayerTicks, stuckChecks, blinks, hbTimer;
+    private boolean wasSeen;
     private Vec3d lastCheckPos = Vec3d.ZERO;
 
     public Viajante0Entity(EntityType<? extends PathAwareEntity> type, World world) {
@@ -60,6 +67,7 @@ public class Viajante0Entity extends PathAwareEntity {
     public void setState(State s) {
         this.dataTracker.set(STATE, s.ordinal());
         this.stateTicks = 0;
+        this.lookedTicks = 0;
     }
 
     @Override
@@ -98,50 +106,64 @@ public class Viajante0Entity extends PathAwareEntity {
 
         ProgressionState st = ProgressionState.get(sw.getServer());
         int phase = Viajante0Director.phase(st);
-        boolean canManipulate = cfg.terrorIntensity >= 0.15;
-        boolean canChase = phase >= 3 && cfg.terrorIntensity >= 0.3;
         double dist = this.distanceTo(target);
         boolean seen = isSeenBy(target);
+        boolean canChase = cfg.terrorIntensity >= 0.3;
+        boolean canManipulate = cfg.terrorIntensity >= 0.15;
+
+        heartbeat(sw, target, dist, phase);
 
         switch (getState()) {
             case OBSERVANDO -> {
                 this.getNavigation().stop();
                 this.lookAtEntity(target, 30f, 30f);
                 lookedTicks = seen ? lookedTicks + 1 : Math.max(0, lookedTicks - 1);
-                if (lookedTicks > 60 || stateTicks > 900) setState(State.DESAPARECENDO);
-                else if (phase >= 2 && stateTicks > 200 + random.nextInt(200)) setState(State.INVESTIGANDO);
+                if (wasSeen && !seen && stateTicks > 20) relocateCloser(sw, target, dist);
+                if (getState() == State.OBSERVANDO) {
+                    if (lookedTicks > 25) {
+                        setState(State.DESAPARECENDO);
+                    } else if (phase >= 3 && canChase && stateTicks > 100) {
+                        setState(phase >= 4 ? State.PERSEGUINDO : State.INVESTIGANDO);
+                    } else if (stateTicks > 400 && canManipulate && random.nextInt(400) == 0) {
+                        setState(State.MANIPULANDO);
+                    } else if (stateTicks > 900) {
+                        setState(State.DESAPARECENDO);
+                    }
+                }
             }
             case INVESTIGANDO -> {
-                this.lookAtEntity(target, 30f, 30f);
-                if (dist > 16) {
-                    if (stateTicks % 10 == 0) this.getNavigation().startMovingTo(target, 0.7);
-                } else this.getNavigation().stop();
-                if (seen && dist < 24) {
-                    setState(canChase && random.nextFloat() < 0.6f ? State.PERSEGUINDO : State.DESAPARECENDO);
-                } else if (stateTicks > 400) {
-                    setState(canManipulate && phase >= 2 ? State.MANIPULANDO : State.DESAPARECENDO);
+                if (seen) {
+                    // congela enquanto é observado
+                    this.getNavigation().stop();
+                    this.setVelocity(0, this.getVelocity().y, 0);
+                    this.lookAtEntity(target, 60f, 60f);
+                    if (++lookedTicks > 240) setState(State.DESAPARECENDO);
+                } else {
+                    lookedTicks = Math.max(0, lookedTicks - 2);
+                    this.lookAtEntity(target, 60f, 60f);
+                    if (stateTicks % 5 == 0) this.getNavigation().startMovingTo(target, phase >= 4 ? 1.5 : 1.25);
                 }
+                if (dist < 2.5) catchPlayer(sw, target, phase);
+                else if (stateTicks > 1200) setState(State.DESAPARECENDO);
             }
             case MANIPULANDO -> {
                 this.getNavigation().stop();
-                if (stateTicks % 25 == 0) manipulate(sw, target);
-                if (stateTicks > 100) setState(State.DESAPARECENDO);
+                if (stateTicks == 1 && target instanceof ServerPlayerEntity sp) HorrorEvents.fireRandom(sp, Math.max(2, phase));
+                if (stateTicks > 80) setState(State.DESAPARECENDO);
             }
             case PERSEGUINDO -> {
                 this.lookAtEntity(target, 60f, 60f);
-                if (stateTicks % 10 == 0) this.getNavigation().startMovingTo(target, 1.15);
+                if (stateTicks % 5 == 0) this.getNavigation().startMovingTo(target, seen ? 1.0 : 1.3);
                 if (stateTicks % 20 == 0) {
                     if (this.getPos().squaredDistanceTo(lastCheckPos) < 0.25) stuckChecks++; else stuckChecks = 0;
                     lastCheckPos = this.getPos();
-                    if (stuckChecks >= 3) setState(State.DESAPARECENDO);
+                    if (stuckChecks >= 2) {
+                        stuckChecks = 0;
+                        if (blinks < 2) { blinks++; blinkBehind(sw, target); } else setState(State.DESAPARECENDO);
+                    }
                 }
-                if (dist < 2.2) {
-                    // Não é um chefe: o contato desorienta e ele some.
-                    target.addStatusEffect(new StatusEffectInstance(StatusEffects.DARKNESS, 100, 0));
-                    target.addStatusEffect(new StatusEffectInstance(StatusEffects.SLOWNESS, 60, 1));
-                    playAt(sw, target.getBlockPos(), SoundEvents.AMBIENT_CAVE.value(), 1.0f, 0.5f);
-                    setState(State.DESAPARECENDO);
-                } else if (stateTicks > 400) setState(State.DESAPARECENDO);
+                if (dist < 2.5) catchPlayer(sw, target, phase);
+                else if (stateTicks > 700) setState(State.DESAPARECENDO);
             }
             case DESAPARECENDO -> {
                 this.getNavigation().stop();
@@ -149,26 +171,64 @@ public class Viajante0Entity extends PathAwareEntity {
                 if (stateTicks >= 20) vanishNow(sw);
             }
         }
+        wasSeen = seen;
     }
 
-    private static final SoundEvent[] NOISES = {
-            SoundEvents.BLOCK_WOODEN_DOOR_CLOSE, SoundEvents.BLOCK_GRAVEL_STEP,
-            SoundEvents.BLOCK_WOOD_STEP, SoundEvents.BLOCK_CHEST_CLOSE
-    };
+    /** Cada vez que o jogador desvia o olhar, ele fica ~28% mais perto. */
+    private void relocateCloser(ServerWorld sw, PlayerEntity t, double dist) {
+        double nd = dist * 0.72;
+        if (nd < 9) { setState(State.DESAPARECENDO); return; }
+        Vec3d d = this.getPos().subtract(t.getPos());
+        Vec3d dir = new Vec3d(d.x, 0, d.z).normalize();
+        int x = (int) Math.floor(t.getX() + dir.x * nd);
+        int z = (int) Math.floor(t.getZ() + dir.z * nd);
+        if (!sw.isChunkLoaded(x >> 4, z >> 4)) return;
+        BlockPos s = Viajante0Director.findStand(sw, x, z, t.getBlockY());
+        if (s == null) return;
+        this.refreshPositionAndAngles(s.getX() + 0.5, s.getY(), s.getZ() + 0.5, this.getYaw(), 0f);
+        this.getNavigation().stop();
+    }
 
-    private void manipulate(ServerWorld sw, PlayerEntity target) {
-        // Sons posicionais de origem desconhecida perto do jogador (placeholders de vanilla).
-        BlockPos at = target.getBlockPos().add(random.nextInt(17) - 8, 0, random.nextInt(17) - 8);
-        SoundEvent se = random.nextInt(3) == 0 ? SoundEvents.AMBIENT_CAVE.value() : NOISES[random.nextInt(NOISES.length)];
-        playAt(sw, at, se, 0.8f, 0.7f + random.nextFloat() * 0.4f);
-        if (!Viajante0Config.INSTANCE.reduceVisualEffects) {
-            sw.spawnParticles(ParticleTypes.REVERSE_PORTAL, target.getX(), target.getY() + 1, target.getZ(),
-                    12, 1.5, 1.0, 1.5, 0.05);
+    /** Se travar na perseguição, reaparece atrás do jogador. */
+    private void blinkBehind(ServerWorld sw, PlayerEntity t) {
+        double yaw = Math.toRadians(t.getYaw());
+        int x = (int) Math.floor(t.getX() + Math.sin(yaw) * 9);
+        int z = (int) Math.floor(t.getZ() - Math.cos(yaw) * 9);
+        if (!sw.isChunkLoaded(x >> 4, z >> 4)) { setState(State.DESAPARECENDO); return; }
+        BlockPos s = Viajante0Director.findStand(sw, x, z, t.getBlockY());
+        if (s == null) { setState(State.DESAPARECENDO); return; }
+        puff(sw, 15);
+        this.refreshPositionAndAngles(s.getX() + 0.5, s.getY(), s.getZ() + 0.5, this.getYaw(), 0f);
+        this.getNavigation().stop();
+    }
+
+    /** Batimento cardíaco que acelera e fica mais alto conforme ele se aproxima. */
+    private void heartbeat(ServerWorld sw, PlayerEntity t, double dist, int phase) {
+        if (phase < 2) return;
+        double range = phase >= 3 ? 50 : 32;
+        if (dist > range) return;
+        if (--hbTimer > 0) return;
+        hbTimer = (int) Math.max(12, Math.min(60, dist * 1.3));
+        float vol = (float) Math.min(1.4, 0.4 + (range - dist) / range);
+        sw.playSound(null, t.getX(), t.getY(), t.getZ(), SoundEvents.ENTITY_WARDEN_HEARTBEAT,
+                SoundCategory.AMBIENT, (float) (vol * Viajante0Config.INSTANCE.soundVolume), 1.0f);
+    }
+
+    private void catchPlayer(ServerWorld sw, PlayerEntity t, int phase) {
+        Viajante0Config cfg = Viajante0Config.INSTANCE;
+        sw.playSound(null, t.getX(), t.getY(), t.getZ(), SoundEvents.ENTITY_WARDEN_ROAR,
+                SoundCategory.HOSTILE, (float) (0.9 * cfg.soundVolume), 0.6f);
+        t.addStatusEffect(new StatusEffectInstance(StatusEffects.DARKNESS, 160, 0));
+        t.addStatusEffect(new StatusEffectInstance(StatusEffects.SLOWNESS, 40, 1));
+        if (!cfg.reduceFlashes) {
+            t.addStatusEffect(new StatusEffectInstance(StatusEffects.BLINDNESS, 50, 0));
+            t.addStatusEffect(new StatusEffectInstance(StatusEffects.NAUSEA, 120, 0));
         }
-    }
-
-    private void playAt(ServerWorld sw, BlockPos pos, SoundEvent ev, float vol, float pitch) {
-        sw.playSound(null, pos, ev, SoundCategory.AMBIENT, (float) (vol * Viajante0Config.INSTANCE.soundVolume), pitch);
+        // Dói, mas nunca mata: só causa dano se o jogador tiver mais de 4 corações.
+        if (phase >= 3 && cfg.terrorIntensity >= 0.5 && t.getHealth() > 8f) {
+            t.damage(this.getDamageSources().mobAttack(this), 4f);
+        }
+        setState(State.DESAPARECENDO);
     }
 
     private void puff(ServerWorld sw, int count) {

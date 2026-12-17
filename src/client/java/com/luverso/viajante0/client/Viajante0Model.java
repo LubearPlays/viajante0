@@ -43,6 +43,7 @@ public class Viajante0Model extends EntityModel<Viajante0Entity> {
         boolean chasing = e.getState() == Viajante0Entity.State.PERSEGUINDO;
         rightArm.pitch = chasing ? -1.2f + sway : -s * 0.4f + sway;
         leftArm.pitch = chasing ? -1.2f - sway : s * 0.4f - sway;
+        head.roll = e.getState() == Viajante0Entity.State.OBSERVANDO ? 0.4f : 0f;
         rightArm.roll = 0.05f;
         leftArm.roll = -0.05f;
     }

@@ -10,6 +10,7 @@ public class Viajante0Renderer extends MobEntityRenderer<Viajante0Entity, Viajan
 
     public Viajante0Renderer(EntityRendererFactory.Context ctx) {
         super(ctx, new Viajante0Model(ctx.getPart(Viajante0Client.LAYER)), 0.0f);
+        this.addFeature(new Viajante0EyesFeature(this));
     }
 
     @Override

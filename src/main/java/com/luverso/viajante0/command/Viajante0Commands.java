@@ -1,5 +1,6 @@
 package com.luverso.viajante0.command;
 
+import com.luverso.viajante0.director.HorrorEvents;
 import com.luverso.viajante0.director.ProgressionState;
 import com.luverso.viajante0.director.Viajante0Director;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -22,8 +23,14 @@ public class Viajante0Commands {
                 .then(CommandManager.literal("spawn").executes(c -> {
                     var p = c.getSource().getPlayerOrThrow();
                     boolean ok = Viajante0Director.spawnNear(p, ProgressionState.get(c.getSource().getServer()));
-                    c.getSource().sendFeedback(() -> Text.literal(ok ? "Viajante 0 apareceu ao longe." : "Sem local válido."), false);
+                    c.getSource().sendFeedback(() -> Text.literal(ok ? "Viajante 0 apareceu." : "Sem local válido."), false);
                     return ok ? 1 : 0;
+                }))
+                .then(CommandManager.literal("evento").executes(c -> {
+                    var p = c.getSource().getPlayerOrThrow();
+                    ProgressionState st = ProgressionState.get(c.getSource().getServer());
+                    HorrorEvents.fireRandom(p, Viajante0Director.phase(st));
+                    return 1;
                 }))
                 .then(CommandManager.literal("reset").executes(c -> {
                     ProgressionState st = ProgressionState.get(c.getSource().getServer());
